@@ -11,6 +11,7 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { createClient } from '@supabase/supabase-js';
+import { escapeHtml, formatHour12, sendBrevoEmail } from './mailer.js';
 
 dotenv.config();
 
@@ -171,6 +172,126 @@ const formatAuditLog = (log) => ({
   notes: log.notes || '',
   createdAt: log.created_at,
 });
+
+const dispatchEmailNotification = (label, notify) => {
+  void Promise.resolve()
+    .then(notify)
+    .catch((error) => {
+      const message = error instanceof Error ? error.message : 'Unknown notification error';
+      console.warn(`[mailer] ${label} notification could not be sent: ${message}`);
+    });
+};
+
+const renderEmailRows = (details) => details
+  .map(([label, value]) => (
+    `<tr><th align="left" style="padding:8px 12px;border-bottom:1px solid #e5e7eb;color:#475569;">${escapeHtml(label)}</th>` +
+    `<td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;color:#17211c;">${escapeHtml(value)}</td></tr>`
+  ))
+  .join('');
+
+const notifyAdminsOfNewBooking = async (booking) => {
+  const { data: admins, error } = await supabase
+    .from('users')
+    .select('email')
+    .eq('role', 'admin')
+    .eq('account_status', 'active')
+    .not('email', 'ilike', '%.sample');
+  if (error) throw error;
+
+  const recipients = [...new Set((admins || [])
+    .map((admin) => admin.email)
+    .filter((email) => typeof email === 'string' && email && !email.toLowerCase().endsWith('.sample')))];
+  if (!recipients.length) return;
+
+  const pitch = booking.pitch || {};
+  const customer = booking.customer || {};
+  const pitchName = pitch.name || 'Football Pitch';
+  const bookingDate = booking.booking_date;
+  const timeSlot = `${formatHour12(booking.start_hour)} – ${formatHour12(booking.end_hour)}`;
+  const frontendUrl = process.env.FRONTEND_URL || process.env.CLIENT_URL || 'http://localhost:5173';
+  const details = [
+    ['Pitch', `${pitchName}${pitch.code ? ` (${pitch.code})` : ''}`],
+    ['Date', bookingDate],
+    ['Time', timeSlot],
+    ['Student / customer', customer.full_name || 'Customer'],
+    ['Email', customer.email || 'Not provided'],
+    ['Department', customer.department || 'Not provided'],
+    ['Contact phone', booking.contact_phone || 'Not provided'],
+    ['Purpose', booking.purpose || 'Not provided'],
+  ];
+  const subject = `New Pitch Booking Request — ${pitchName} (${bookingDate})`;
+  const text = [
+    'A new football pitch booking request has been submitted.',
+    ...details.map(([label, value]) => `${label}: ${value}`),
+    '',
+    `Open Franco Sports: ${frontendUrl}`,
+  ].join('\n');
+  const html = `
+    <div style="max-width:640px;margin:0 auto;padding:24px;font-family:Arial,sans-serif;color:#17211c;">
+      <h1 style="margin:0 0 12px;font-size:22px;">New pitch booking request</h1>
+      <p style="margin:0 0 18px;color:#475569;">A customer has submitted a booking request for administrator review.</p>
+      <table role="presentation" style="width:100%;border-collapse:collapse;">${renderEmailRows(details)}</table>
+      <p style="margin:22px 0 0;">
+        <a href="${escapeHtml(frontendUrl)}" style="display:inline-block;padding:10px 16px;border-radius:6px;background:#285c3e;color:#fff;text-decoration:none;">Open Franco Sports</a>
+      </p>
+    </div>`;
+
+  await sendBrevoEmail({ to: recipients, subject, html, text });
+};
+
+const notifyCustomerOfBookingDecision = async (booking, decision) => {
+  const customerEmail = booking.customer?.email;
+  if (!customerEmail || customerEmail.toLowerCase().endsWith('.sample')) return;
+
+  const statusLabels = {
+    approved: 'Approved',
+    rejected: 'Rejected',
+    cancelled: 'Cancelled',
+  };
+  const statusMessages = {
+    approved: 'Your pitch booking request has been approved.',
+    rejected: 'Your pitch booking request has been rejected.',
+    cancelled: 'Your approved pitch booking has been cancelled by an administrator.',
+  };
+  const statusLabel = statusLabels[decision];
+  const pitchName = booking.pitch?.name || 'Football Pitch';
+  const location = booking.pitch?.location || 'Location not listed';
+  const bookingDate = booking.booking_date;
+  const timeSlot = `${formatHour12(booking.start_hour)} – ${formatHour12(booking.end_hour)}`;
+  const notes = typeof booking.admin_notes === 'string' ? booking.admin_notes.trim() : '';
+  const customerName = booking.customer.full_name || 'Customer';
+  const details = [
+    ['Customer', customerName],
+    ['Pitch', pitchName],
+    ['Location', location],
+    ['Date', bookingDate],
+    ['Time', timeSlot],
+  ];
+  const subject = `Pitch Booking ${decision.toUpperCase()} — ${pitchName} (${bookingDate})`;
+  const text = [
+    `Hello ${customerName},`,
+    '',
+    statusMessages[decision],
+    ...details.map(([label, value]) => `${label}: ${value}`),
+    ...(notes ? ['', `Administrator note: ${notes}`] : []),
+    '',
+    'Franco Sports',
+  ].join('\n');
+  const html = `
+    <div style="max-width:640px;margin:0 auto;padding:24px;font-family:Arial,sans-serif;color:#17211c;">
+      <h1 style="margin:0 0 12px;font-size:22px;">Pitch booking update</h1>
+      <p style="margin:0 0 16px;">Hello ${escapeHtml(customerName)},</p>
+      <p style="margin:0 0 18px;">
+        <span style="display:inline-block;padding:6px 10px;border-radius:999px;background:#eef2f7;color:#17211c;font-weight:bold;">${statusLabel}</span>
+        <span style="margin-left:8px;color:#475569;">${escapeHtml(statusMessages[decision])}</span>
+      </p>
+      <table role="presentation" style="width:100%;border-collapse:collapse;">${renderEmailRows(details)}</table>
+      ${notes ? `<p style="margin:18px 0 0;"><strong>Administrator note:</strong> ${escapeHtml(notes)}</p>` : ''}
+      <p style="margin:22px 0 0;color:#475569;">Franco Sports</p>
+    </div>`;
+
+  await sendBrevoEmail({ to: customerEmail, subject, html, text });
+};
 
 // ==========================================
 // 3. AUTHENTICATION & RBAC MIDDLEWARES
@@ -583,6 +704,7 @@ app.post('/api/bookings', requireAuth, requireRole('customer'), async (req, res)
       notes: `Requested ${bookingDate} (${String(start).padStart(2, '0')}:00–${String(end).padStart(2, '0')}:00)`,
     });
 
+    dispatchEmailNotification('new booking admin', () => notifyAdminsOfNewBooking(created));
     res.status(201).json(formatBooking(created));
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -703,6 +825,7 @@ app.patch('/api/bookings/:id/decision', requireAuth, requireRole('admin'), async
       notes: adminNotes || `Marked as ${decision} by administrator.`,
     });
 
+    dispatchEmailNotification('booking decision customer', () => notifyCustomerOfBookingDecision(updated, decision));
     res.json(formatBooking(updated));
   } catch (err) {
     res.status(500).json({ message: err.message });
